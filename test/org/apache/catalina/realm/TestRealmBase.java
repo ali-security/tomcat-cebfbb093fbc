@@ -984,4 +984,45 @@ public class TestRealmBase {
         constraints = mapRealm.findSecurityConstraints(request, context);
         Assert.assertFalse(mapRealm.hasResourcePermission(request, response, constraints, null));
     }
+
+
+    @Test
+    public void testContextRootConstraint() throws IOException {
+        // Deny access to the context root via the special "" URL pattern
+        SecurityConstraint constraint = new SecurityConstraint();
+        SecurityCollection collection = new SecurityCollection();
+        collection.addPatternDecoded("");
+        constraint.addCollection(collection);
+        // Empty auth -> deny
+        constraint.setAuthConstraint(true);
+
+        TesterMapRealm mapRealm = new TesterMapRealm();
+        Response response = new TesterResponse();
+
+        // Context root requested as "/" must be blocked
+        TesterRequest request = new TesterRequest("/");
+        Context context = request.getContext();
+        request.getMappingData().context = context;
+        request.setMethod("GET");
+        context.addConstraint(constraint);
+
+        SecurityConstraint[] constraints = mapRealm.findSecurityConstraints(request, context);
+        Assert.assertNotNull(constraints);
+        Assert.assertFalse(mapRealm.hasResourcePermission(request, response, constraints, null));
+
+        // Context root requested as "" must be blocked
+        request = new TesterRequest("");
+        request.getMappingData().context = context;
+        request.setMethod("GET");
+        constraints = mapRealm.findSecurityConstraints(request, context);
+        Assert.assertNotNull(constraints);
+        Assert.assertFalse(mapRealm.hasResourcePermission(request, response, constraints, null));
+
+        // Other paths are not covered by the "" pattern
+        request = new TesterRequest("/foo");
+        request.getMappingData().context = context;
+        request.setMethod("GET");
+        constraints = mapRealm.findSecurityConstraints(request, context);
+        Assert.assertNull(constraints);
+    }
 }
