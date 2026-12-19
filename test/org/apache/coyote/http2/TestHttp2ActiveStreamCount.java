@@ -27,6 +27,9 @@ import org.apache.coyote.Adapter;
 import org.apache.coyote.Request;
 import org.apache.coyote.http11.upgrade.InternalHttpUpgradeHandler;
 import org.apache.tomcat.util.http.MimeHeaders;
+import org.apache.tomcat.util.net.NioChannel;
+import org.apache.tomcat.util.net.NioEndpoint;
+import org.apache.tomcat.util.net.SocketEvent;
 
 /**
  * Tests for the counting of active (remote) HTTP/2 streams (CVE-2024-34750).
@@ -53,10 +56,10 @@ public class TestHttp2ActiveStreamCount extends Http2TestBase {
      */
     @Test
     public void testClientResetRemovesStreamFromActiveCountOnceOnly() throws Exception {
-        Http2UpgradeHandler handler = new Http2UpgradeHandler(null, null);
+        Http2UpgradeHandler handler = createHandler();
 
         // Client sends HEADERS with the end of stream flag set
-        handler.headersStart(3, true);
+        receiveHeaders(handler, 3, true);
         handler.receivedEndOfStream(3);
         Stream stream = handler.getStream(3, true);
         // Stream is half closed (remote) so it is still active
@@ -89,14 +92,14 @@ public class TestHttp2ActiveStreamCount extends Http2TestBase {
      */
     @Test
     public void testTrailerHeadersDoNotAddStreamToActiveCountTwice() throws Exception {
-        Http2UpgradeHandler handler = new Http2UpgradeHandler(null, null);
+        Http2UpgradeHandler handler = createHandler();
 
         // Request headers without the end of stream flag
-        handler.headersStart(3, false);
+        receiveHeaders(handler, 3, false);
         Assert.assertEquals(1, handler.activeRemoteStreamCount.get());
 
         // Trailer fields with the end of stream flag
-        handler.headersStart(3, true);
+        receiveHeaders(handler, 3, true);
         Assert.assertEquals("Stream added to the active stream count more than once",
                 1, handler.activeRemoteStreamCount.get());
         handler.receivedEndOfStream(3);
@@ -118,7 +121,7 @@ public class TestHttp2ActiveStreamCount extends Http2TestBase {
      */
     @Test
     public void testStreamCreatedByPriorityFrameAddedToActiveCount() throws Exception {
-        Http2UpgradeHandler handler = new Http2UpgradeHandler(null, null);
+        Http2UpgradeHandler handler = createHandler();
 
         // PRIORITY frame creates the stream in the idle state
         handler.reprioritise(3, 0, false, 16);
@@ -126,7 +129,7 @@ public class TestHttp2ActiveStreamCount extends Http2TestBase {
         Assert.assertEquals(0, handler.activeRemoteStreamCount.get());
 
         // HEADERS frame opens the stream
-        handler.headersStart(3, true);
+        receiveHeaders(handler, 3, true);
         Assert.assertEquals("Stream created by a PRIORITY frame not added to the active stream count",
                 1, handler.activeRemoteStreamCount.get());
         handler.receivedEndOfStream(3);
@@ -157,11 +160,52 @@ public class TestHttp2ActiveStreamCount extends Http2TestBase {
 
 
     /*
+     * A stream that would exceed the maximum number of concurrent streams must
+     * not be refused until the complete header block has been received
+     * (CVE-2020-13943). If the stream is refused as soon as the HEADERS frame
+     * starts to be processed, the header block is swallowed without being
+     * decoded, the HPACK state is no longer in sync with the client and a
+     * subsequent request on the connection may be processed using headers from
+     * a previous request.
+     */
+    @Test
+    public void testStreamExceedingConcurrentStreamLimitRefusedOnceHeadersReceived()
+            throws Exception {
+        Http2UpgradeHandler handler = createHandler();
+        handler.setMaxConcurrentStreams(1);
+
+        // Stream 3 is active
+        receiveHeaders(handler, 3, true);
+        Assert.assertEquals(1, handler.activeRemoteStreamCount.get());
+
+        // Stream 5 exceeds the limit. The start of the header block must still
+        // be accepted so that the header block is decoded.
+        HpackDecoder.HeaderEmitter emitter = handler.headersStart(5, true);
+        Stream stream = handler.getStream(5, true);
+        Assert.assertSame("Header block not passed to the stream for decoding", stream, emitter);
+        emitRequestHeaders(stream);
+        Assert.assertEquals("Stream counted as active before the header block was complete",
+                1, handler.activeRemoteStreamCount.get());
+
+        // The stream is refused once the complete header block has been
+        // received
+        try {
+            handler.headersEnd(5);
+            Assert.fail("Stream exceeding the maximum concurrent streams limit was not refused");
+        } catch (StreamException se) {
+            Assert.assertEquals(Http2Error.REFUSED_STREAM, se.getError());
+            Assert.assertEquals(5, se.getStreamId());
+        }
+        Assert.assertEquals("Refused stream left in the active stream count",
+                1, handler.activeRemoteStreamCount.get());
+    }
+
+
+    /*
      * End to end test. A stream that is reset by the server because the
-     * request headers exceed the configured limits must be removed from the
-     * count of active streams. Note that the stream is added to that count as
-     * soon as the HEADERS frame starts to be processed - before the point at
-     * which the limits are found to have been exceeded.
+     * request headers exceed the configured limits must not be left in the
+     * count of active streams. Note that the stream is only added to that
+     * count once the complete header block has been received and validated.
      */
     @Test
     public void testExcessiveHeadersResetReturnsActiveStreamCountToZero() throws Exception {
@@ -383,6 +427,50 @@ public class TestHttp2ActiveStreamCount extends Http2TestBase {
         readFramesUntil("3-EndOfStream\n");
 
         awaitActiveStreamCount(handler, 0);
+    }
+
+
+    /*
+     * Creates an upgrade handler that can be used without a network
+     * connection. Streams for which the complete request headers have been
+     * received are not passed to a container for processing.
+     */
+    private static Http2UpgradeHandler createHandler() {
+        Http2UpgradeHandler handler = new Http2UpgradeHandler(null, null) {
+            @Override
+            void processStreamOnContainerThread(StreamProcessor streamProcessor,
+                    SocketEvent event, boolean initial) {
+                // NO-OP. There is no container to process the request.
+            }
+        };
+        handler.setSocketWrapper(new NioEndpoint.NioSocketWrapper(
+                new NioChannel(null, null), new NioEndpoint()));
+        return handler;
+    }
+
+
+    /*
+     * Simulates the receipt of a complete header block (a single HEADERS frame
+     * with the end of headers flag set) for the given stream. A stream is only
+     * counted as active once the complete header block has been received.
+     */
+    private static void receiveHeaders(Http2UpgradeHandler handler, int streamId,
+            boolean endOfStream) throws Exception {
+        handler.headersStart(streamId, endOfStream);
+        Stream stream = handler.getStream(streamId, true);
+        if (stream.getCoyoteRequest().method().isNull()) {
+            // Request headers. Trailer fields do not include pseudo headers.
+            emitRequestHeaders(stream);
+        }
+        handler.headersEnd(streamId);
+    }
+
+
+    private static void emitRequestHeaders(Stream stream) throws Exception {
+        stream.emitHeader(":method", "GET");
+        stream.emitHeader(":scheme", "http");
+        stream.emitHeader(":path", "/simple");
+        stream.emitHeader(":authority", "localhost:8080");
     }
 
 
