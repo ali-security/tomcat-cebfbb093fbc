@@ -563,6 +563,50 @@ public class TestUtf8 {
     }
 
 
+    @Test
+    public void testHarmonyDecoderOverflowSupplementaryCharacter() {
+        // 'a' followed by U+1F600 which is encoded as the 4-byte sequence
+        // F0 9F 98 80 and decodes to a surrogate pair
+        String expected = "a" + new String(Character.toChars(0x1F600));
+        byte[] input = expected.getBytes(StandardCharsets.UTF_8);
+        Assert.assertEquals(5, input.length);
+
+        CharsetDecoder decoder = new Utf8Decoder();
+        decoder.onMalformedInput(CodingErrorAction.REPORT);
+        decoder.onUnmappableCharacter(CodingErrorAction.REPORT);
+
+        ByteBuffer bb = ByteBuffer.wrap(input);
+        // Room for 'a' but only one of the two chars of the surrogate pair
+        CharBuffer cb = CharBuffer.allocate(2);
+
+        CoderResult cr = decoder.decode(bb, cb, true);
+        Assert.assertTrue(cr.isOverflow());
+        // The input must point to the first byte of the 4-byte sequence and
+        // the output must include the 'a' that was decoded
+        Assert.assertEquals(1, bb.position());
+        Assert.assertEquals(1, cb.position());
+
+        // Drain the output and keep decoding. Each call must make progress.
+        StringBuilder result = new StringBuilder();
+        cb.flip();
+        result.append(cb);
+        cb.clear();
+        int loops = 0;
+        while (cr.isOverflow()) {
+            loops++;
+            Assert.assertTrue("Decoder failed to make progress", loops < 5);
+            cr = decoder.decode(bb, cb, true);
+            Assert.assertFalse(cr.isError());
+            cb.flip();
+            result.append(cb);
+            cb.clear();
+        }
+        Assert.assertTrue(cr.isUnderflow());
+        Assert.assertFalse(bb.hasRemaining());
+        Assert.assertEquals(expected, result.toString());
+    }
+
+
     private void doTest(CharsetDecoder decoder, Utf8TestCase testCase,
             int flags) {
 

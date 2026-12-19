@@ -16,6 +16,8 @@
  */
 package org.apache.tomcat.util.buf;
 
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
 import java.nio.charset.Charset;
 import java.nio.charset.MalformedInputException;
 import java.nio.charset.StandardCharsets;
@@ -139,5 +141,39 @@ public class TestB2CConverter {
             e = mie;
         }
         Assert.assertNotNull(e);
+    }
+
+    @Test
+    public void testUtf8SupplementaryCharacterOverflow() throws Exception {
+        // 'a' followed by supplementary characters (each a 4-byte UTF-8
+        // sequence that decodes to a surrogate pair). With an even sized
+        // char buffer there is exactly one char of space left when the next
+        // supplementary character needs to be decoded.
+        String supplementary = new String(Character.toChars(0x1F600));
+        StringBuilder sb = new StringBuilder("a");
+        for (int i = 0; i < 4; i++) {
+            sb.append(supplementary);
+        }
+        String expected = sb.toString();
+        byte[] input = expected.getBytes(StandardCharsets.UTF_8);
+
+        B2CConverter conv = new B2CConverter(StandardCharsets.UTF_8);
+        ByteBuffer bb = ByteBuffer.wrap(input);
+        CharBuffer cb = CharBuffer.allocate(8);
+        cb.limit(0);
+
+        StringBuilder result = new StringBuilder();
+        int loops = 0;
+        while (bb.hasRemaining()) {
+            loops++;
+            Assert.assertTrue("Converter failed to make progress",
+                    loops <= input.length);
+            // Consume all the decoded characters, as InputBuffer does
+            cb.position(0);
+            cb.limit(0);
+            conv.convert(bb, cb, null, true);
+            result.append(cb.toString());
+        }
+        Assert.assertEquals(expected, result.toString());
     }
 }
