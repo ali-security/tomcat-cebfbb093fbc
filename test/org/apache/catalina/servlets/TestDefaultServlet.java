@@ -593,6 +593,42 @@ public class TestDefaultServlet extends TomcatBaseTest {
         tomcat.stop();
     }
 
+    /*
+     * CVE-2018-11784: a directory redirect must never be protocol relative.
+     */
+    @Test
+    public void testDirectoryRedirectNotProtocolRelative() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        File appDir = new File("test/webapp");
+        Context ctx = tomcat.addContext("", appDir.getAbsolutePath());
+
+        Tomcat.addServlet(ctx, "default", new DefaultServlet());
+        ctx.addServletMappingDecoded("/", "default");
+
+        tomcat.start();
+
+        TestCustomErrorClient client = new TestCustomErrorClient(getPort());
+        client.setRequest(new String[] {
+                "GET //attacker.example/%2e%2e/bug45nnn HTTP/1.1" + CRLF +
+                "Host: localhost" + CRLF +
+                "Connection: close" + CRLF +
+                CRLF });
+        client.connect();
+        client.processRequest();
+
+        Assert.assertTrue(client.getResponseLine(), client.isResponse302());
+        String location = null;
+        for (String header : client.getResponseHeaders()) {
+            if (header.toLowerCase(Locale.ENGLISH).startsWith("location:")) {
+                location = header.substring("location:".length()).trim();
+            }
+        }
+        Assert.assertNotNull(location);
+        Assert.assertEquals("/attacker.example/%2e%2e/bug45nnn/", location);
+        Assert.assertFalse(location, location.startsWith("//"));
+    }
+
     public static int getUrl(String path, ByteChunk out,
             Map<String, List<String>> resHead) throws IOException {
         out.recycle();
