@@ -238,6 +238,83 @@ public class TestStandardWrapper extends TomcatBaseTest {
         assertTrue(bc.toString().contains("00-OK"));
     }
 
+    /*
+     * CVE-2018-1305. A @ServletSecurity constraint applies to the URL patterns
+     * the Servlet is mapped to and everything below them. It must be enforced
+     * from web application start, not only once the annotated Servlet has been
+     * loaded.
+     */
+    @Test
+    public void testSecurityAnnotationsAppliedBeforeServletLoaded()
+            throws Exception {
+        // Setup Tomcat instance
+        Tomcat tomcat = getTomcatInstance();
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        // Annotated Servlet - never loaded and never requested directly
+        Tomcat.addServlet(ctx, "deny", DenyAllServlet.class.getName());
+        ctx.addServletMappingDecoded("/protected/*", "deny");
+
+        // Unannotated Servlet mapped to an exact URL below the protected path
+        Tomcat.addServlet(ctx, "exact", TestServlet.class.getName());
+        ctx.addServletMappingDecoded("/protected/exact", "exact");
+
+        tomcat.start();
+
+        doTestSecurityAnnotationsAppliedBeforeServletLoaded();
+    }
+
+    @Test
+    public void testSecurityAnnotationsAddServletByClassNameAppliedBeforeLoad()
+            throws Exception {
+        // Setup Tomcat instance
+        Tomcat tomcat = getTomcatInstance();
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        ctx.addServletContainerInitializer(new ProtectedPathSCI(), null);
+
+        tomcat.start();
+
+        doTestSecurityAnnotationsAppliedBeforeServletLoaded();
+    }
+
+    private void doTestSecurityAnnotationsAppliedBeforeServletLoaded()
+            throws Exception {
+        ByteChunk bc = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/protected/exact",
+                bc, null, null);
+
+        assertTrue(bc.getLength() > 0);
+        assertEquals(403, rc);
+
+        bc.recycle();
+
+        rc = getUrl("http://localhost:" + getPort() + "/protected/other",
+                bc, null, null);
+
+        assertTrue(bc.getLength() > 0);
+        assertEquals(403, rc);
+    }
+
+    public static class ProtectedPathSCI implements ServletContainerInitializer {
+
+        @Override
+        public void onStartup(Set<Class<?>> c, ServletContext ctx)
+                throws ServletException {
+            ServletRegistration.Dynamic deny =
+                    ctx.addServlet("deny", DenyAllServlet.class.getName());
+            deny.addMapping("/protected/*");
+
+            ServletRegistration.Dynamic exact =
+                    ctx.addServlet("exact", TestServlet.class.getName());
+            exact.addMapping("/protected/exact");
+        }
+    }
+
     private void doTestSecurityAnnotationsAddServlet(boolean useCreateServlet)
             throws Exception {
 
