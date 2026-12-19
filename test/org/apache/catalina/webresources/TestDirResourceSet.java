@@ -23,9 +23,11 @@ import java.nio.file.Path;
 import java.nio.file.attribute.FileAttribute;
 
 import org.junit.AfterClass;
+import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.catalina.WebResourceLockSet.ResourceLock;
 import org.apache.catalina.WebResourceRoot;
 import org.apache.catalina.WebResourceSet;
 import org.apache.catalina.startup.ExpandWar;
@@ -67,6 +69,54 @@ public class TestDirResourceSet extends AbstractTestResourceSet {
     @Override
     public File getBaseDir() {
         return dir1;
+    }
+
+    @Test
+    public void testLockKeyIsCaseInsensitiveAndNormalized() {
+        DirResourceSet set = new DirResourceSet(new TesterWebResourceRoot(), "/",
+                getBaseDir().getAbsolutePath(), "/");
+        ResourceLock write = set.lockForWrite("/Foo/Bar.TXT");
+        try {
+            Assert.assertTrue(write.reentrantLock.isWriteLocked());
+            ResourceLock other = set.lockForWrite("/foo/x/../bar.txt");
+            try {
+                // Same lock object for paths differing only by case / normalization
+                Assert.assertSame(write, other);
+                Assert.assertEquals(2, write.reentrantLock.getWriteHoldCount());
+            } finally {
+                set.unlockForWrite(other);
+            }
+        } finally {
+            set.unlockForWrite(write);
+        }
+        Assert.assertFalse(write.reentrantLock.isWriteLocked());
+        Assert.assertEquals(0, write.count.get());
+    }
+
+    @Test
+    public void testWriteBlocksReadOfCaseVariant() throws Exception {
+        final DirResourceSet set = new DirResourceSet(new TesterWebResourceRoot(), "/",
+                getBaseDir().getAbsolutePath(), "/");
+        ResourceLock write = set.lockForWrite("/index.JSP");
+        final boolean[] acquired = new boolean[1];
+        Thread t = new Thread() {
+            @Override
+            public void run() {
+                ResourceLock read = set.lockForRead("/INDEX.jsp");
+                acquired[0] = true;
+                set.unlockForRead(read);
+            }
+        };
+        try {
+            t.start();
+            t.join(500);
+            Assert.assertTrue(t.isAlive());
+        } finally {
+            set.unlockForWrite(write);
+        }
+        t.join(5000);
+        Assert.assertFalse(t.isAlive());
+        Assert.assertTrue(acquired[0]);
     }
 
     @Override
