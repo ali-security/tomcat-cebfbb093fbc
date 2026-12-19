@@ -123,7 +123,10 @@ public class TestRequestMultipartCleanup extends TomcatBaseTest {
 
         String response = doMultipartRequest(uploadDir, -1, -1, 1, toBytes(body));
 
-        Assert.assertTrue(response, response.contains("getParts=IllegalStateException"));
+        // maxParameterCount also limits the number of parts so the request is
+        // rejected while the parts are being read, with an IOException wrapping
+        // a FileCountLimitExceededException.
+        Assert.assertTrue(response, response.contains("getParts=IOException"));
         Assert.assertEquals(response, "tempFiles=0", getField(response, "tempFiles"));
         assertNoTempFiles(uploadDir);
         Assert.assertEquals(response, "published=0", getField(response, "published"));
@@ -300,6 +303,8 @@ public class TestRequestMultipartCleanup extends TomcatBaseTest {
                 out.println("getParts=" + req.getParts().size());
             } catch (IllegalStateException ise) {
                 out.println("getParts=IllegalStateException");
+            } catch (IOException ioe) {
+                out.println("getParts=IOException");
             }
 
             // The parts that parseParts() published on the internal request.

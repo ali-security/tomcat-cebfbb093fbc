@@ -84,6 +84,10 @@ public final class Parameters {
         this.limit = limit;
     }
 
+    public int size() {
+        return parameterCount;
+    }
+
     /**
      * @return The current encoding
      *
