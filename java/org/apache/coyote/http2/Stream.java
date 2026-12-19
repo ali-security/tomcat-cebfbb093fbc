@@ -339,10 +339,42 @@ public class Stream extends AbstractStream implements HeaderEmitter {
                 } else {
                     coyoteRequest.serverName().setString(value);
                 }
+                // Match host name with SNI if required
+                if (!handler.checkSni(coyoteRequest.serverName().getString())) {
+                    throw new HpackException(sm.getString("stream.host.sni", getConnectionId(),
+                            getIdentifier(), value, handler.getSniHostName()));
+                }
             } else {
                 throw new HpackException(sm.getString("stream.header.duplicate",
                         getConnectionId(), getIdentifier(), ":authority" ));
             }
+            break;
+        }
+        case "host": {
+            if (headerState == HEADER_STATE_TRAILER && !handler.isTrailerHeaderAllowed(name)) {
+                break;
+            }
+            // Use the host header if :authority is not present
+            if (coyoteRequest.serverName().isNull()) {
+                int i = value.lastIndexOf(':');
+                if (i > -1 && value.lastIndexOf(']') < i) {
+                    coyoteRequest.serverName().setString(value.substring(0, i));
+                    try {
+                        coyoteRequest.setServerPort(Integer.parseInt(value.substring(i + 1)));
+                    } catch (NumberFormatException e) {
+                        throw new HpackException(sm.getString("stream.host.sni", getConnectionId(),
+                                getIdentifier(), value, handler.getSniHostName()));
+                    }
+                } else {
+                    coyoteRequest.serverName().setString(value);
+                }
+                // Match host name with SNI if required
+                if (!handler.checkSni(coyoteRequest.serverName().getString())) {
+                    throw new HpackException(sm.getString("stream.host.sni", getConnectionId(),
+                            getIdentifier(), value, handler.getSniHostName()));
+                }
+            }
+            coyoteRequest.getMimeHeaders().addValue(name).setString(value);
             break;
         }
         case "cookie": {
@@ -387,7 +419,7 @@ public class Stream extends AbstractStream implements HeaderEmitter {
 
     final boolean receivedEndOfHeaders() throws ConnectionException {
         if (coyoteRequest.method().isNull() || coyoteRequest.scheme().isNull() ||
-                coyoteRequest.requestURI().isNull()) {
+                coyoteRequest.requestURI().isNull() || coyoteRequest.serverName().isNull()) {
             throw new ConnectionException(sm.getString("stream.header.required",
                     getConnectionId(), getIdentifier()), Http2Error.PROTOCOL_ERROR);
         }

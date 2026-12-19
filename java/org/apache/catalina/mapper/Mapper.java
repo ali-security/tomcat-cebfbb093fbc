@@ -743,30 +743,43 @@ public final class Mapper {
         uri.setLimit(-1);
 
         // Virtual host mapping
-        MappedHost[] hosts = this.hosts;
-        MappedHost mappedHost = exactFindIgnoreCase(hosts, host);
-        if (mappedHost == null) {
-            // Note: Internally, the Mapper does not use the leading * on a
-            //       wildcard host. This is to allow this shortcut.
-            int firstDot = host.indexOf('.');
-            if (firstDot > -1) {
-                int offset = host.getOffset();
-                try {
-                    host.setOffset(firstDot + offset);
-                    mappedHost = exactFindIgnoreCase(hosts, host);
-                } finally {
-                    // Make absolutely sure this gets reset
-                    host.setOffset(offset);
+        boolean trailingPeriodRemoved = false;
+        MappedHost mappedHost = null;
+        try {
+            if (host.length() > 0 && host.charAt(host.length() - 1)  == '.') {
+                host.setEnd(host.getEnd() - 1);
+                trailingPeriodRemoved = true;
+            }
+            MappedHost[] hosts = this.hosts;
+            mappedHost = exactFindIgnoreCase(hosts, host);
+            if (mappedHost == null) {
+                // Note: Internally, the Mapper does not use the leading * on a
+                //       wildcard host. This is to allow this shortcut.
+                int firstDot = host.indexOf('.');
+                if (firstDot > -1) {
+                    int offset = host.getOffset();
+                    try {
+                        host.setOffset(firstDot + offset);
+                        mappedHost = exactFindIgnoreCase(hosts, host);
+                    } finally {
+                        // Make absolutely sure this gets reset
+                        host.setOffset(offset);
+                    }
+                }
+                if (mappedHost == null) {
+                    mappedHost = defaultHost;
+                    if (mappedHost == null) {
+                        return;
+                    }
                 }
             }
-            if (mappedHost == null) {
-                mappedHost = defaultHost;
-                if (mappedHost == null) {
-                    return;
-                }
+            mappingData.host = mappedHost.object;
+        } finally {
+            // Make absolutely sure this gets reset if required
+            if (trailingPeriodRemoved) {
+                host.setEnd(host.getEnd() + 1);
             }
         }
-        mappingData.host = mappedHost.object;
 
         // Context mapping
         ContextList contextList = mappedHost.contextList;

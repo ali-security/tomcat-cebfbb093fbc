@@ -50,6 +50,11 @@ public final class TesterSupport {
 
     public static final String ROLE = "testrole";
 
+    public static final String LOCALHOST_JKS = "test/org/apache/tomcat/util/net/localhost.jks";
+    public static final String LOCALHOST_CERT_PEM = "test/org/apache/tomcat/util/net/localhost-cert.pem";
+    public static final String LOCALHOST_KEY_PEM = "test/org/apache/tomcat/util/net/localhost-key.pem";
+    public static final String JKS_PASS = "changeit";
+
     public static void initSsl(Tomcat tomcat) {
         initSsl(tomcat, "localhost.jks", null, null);
     }

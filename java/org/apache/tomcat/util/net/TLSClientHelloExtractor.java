@@ -20,6 +20,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 import org.apache.juli.logging.Log;
 import org.apache.juli.logging.LogFactory;
@@ -235,7 +236,11 @@ public class TLSClientHelloExtractor {
             char serverNameSize = bb.getChar();
             byte[] serverNameBytes = new byte[serverNameSize];
             bb.get(serverNameBytes);
-            return new String(serverNameBytes, StandardCharsets.UTF_8);
+            String result = new String(serverNameBytes, StandardCharsets.UTF_8).toLowerCase(Locale.ENGLISH);
+            if (result.endsWith(".")) {
+                throw new IllegalArgumentException(sm.getString("sniExtractor.host.invalid.trailingPeriod", result));
+            }
+            return result;
         } else {
             skipBytes(bb, extensionDataSize);
         }
