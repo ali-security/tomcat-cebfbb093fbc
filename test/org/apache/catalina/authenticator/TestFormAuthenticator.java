@@ -27,6 +27,7 @@ import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -294,6 +295,176 @@ public class TestFormAuthenticator extends TomcatBaseTest {
 
         assertTrue(!originalSessionId.equals(newSessionId));
         client.reset();
+    }
+
+
+    /*
+     * CVE-2019-17563. Once the FORM login request has been processed, the
+     * session ID that was in use before authentication must no longer provide
+     * access to the protected resource. Previously the authenticated Principal
+     * was only stored as a session note and the session ID was not changed
+     * until the browser followed the redirect to the original request, leaving
+     * a window where an attacker who had fixated the pre-authentication session
+     * ID could complete the authentication on behalf of the victim.
+     */
+    @Test
+    public void testSessionFixationAfterLoginWithCache() throws Exception {
+        doTestSessionFixationAfterLogin(true);
+    }
+
+
+    @Test
+    public void testSessionFixationAfterLoginWithoutCache() throws Exception {
+        doTestSessionFixationAfterLogin(false);
+    }
+
+
+    private void doTestSessionFixationAfterLogin(boolean cache) throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        Context ctx = tomcat.addContext("", System.getProperty("java.io.tmpdir"));
+        Tomcat.addServlet(ctx, "Protected", new FixationProtectedServlet());
+        ctx.addServletMappingDecoded("/protected", "Protected");
+        Tomcat.addServlet(ctx, "Login", new FixationLoginServlet());
+        ctx.addServletMappingDecoded("/login", "Login");
+
+        SecurityConstraint constraint = new SecurityConstraint();
+        SecurityCollection collection = new SecurityCollection();
+        collection.setName("Protected");
+        collection.addPatternDecoded("/protected");
+        constraint.addCollection(collection);
+        constraint.addAuthRole("tomcat");
+        ctx.addConstraint(constraint);
+
+        LoginConfig lc = new LoginConfig();
+        lc.setAuthMethod("FORM");
+        lc.setLoginPage("/login");
+        lc.setErrorPage("/login");
+        ctx.setLoginConfig(lc);
+        FormAuthenticator authenticator = new FormAuthenticator();
+        authenticator.setCache(cache);
+        ctx.getPipeline().addValve(authenticator);
+
+        TesterMapRealm realm = new TesterMapRealm();
+        realm.addUser("tomcat", "tomcat");
+        realm.addUserRole("tomcat", "tomcat");
+        ctx.setRealm(realm);
+
+        tomcat.start();
+
+        // Victim requests the protected resource and is shown the login page.
+        // The attacker is assumed to know (have fixated) this session ID.
+        FixationClient victim = new FixationClient(getPort());
+        victim.doRequest("GET", "/protected", null, null);
+        assertTrue(victim.getResponseLine(), victim.isResponse200());
+        assertTrue(victim.getResponseBody(),
+                victim.getResponseBody().contains(FixationLoginServlet.LOGIN_PAGE));
+        String fixatedSessionId = victim.getSessionId();
+        assertNotNull(fixatedSessionId);
+
+        // Victim submits valid credentials
+        victim.setSessionId(null);
+        victim.doRequest("POST", "/j_security_check", fixatedSessionId,
+                "j_username=tomcat&j_password=tomcat");
+        assertTrue(victim.getResponseLine(), victim.isResponse303());
+        String authenticatedSessionId = victim.getSessionId();
+        assertNotNull("The session ID was not changed on login", authenticatedSessionId);
+        assertFalse(fixatedSessionId.equals(authenticatedSessionId));
+
+        // Before the victim follows the redirect, the attacker requests the
+        // original resource using the fixated session ID
+        FixationClient attacker = new FixationClient(getPort());
+        attacker.doRequest("GET", "/protected", fixatedSessionId, null);
+        assertTrue(attacker.getResponseLine(), attacker.isResponse200());
+        assertFalse(attacker.getResponseBody(),
+                attacker.getResponseBody().contains(FixationProtectedServlet.PROTECTED));
+        assertTrue(attacker.getResponseBody(),
+                attacker.getResponseBody().contains(FixationLoginServlet.LOGIN_PAGE));
+
+        // The victim still completes the login normally
+        victim.doRequest("GET", "/protected", authenticatedSessionId, null);
+        assertTrue(victim.getResponseLine(), victim.isResponse200());
+        assertTrue(victim.getResponseBody(), victim.getResponseBody().contains(
+                FixationProtectedServlet.PROTECTED + "tomcat"));
+        String currentSessionId = victim.getSessionId();
+
+        victim.doRequest("GET", "/protected", currentSessionId, null);
+        assertTrue(victim.getResponseLine(), victim.isResponse200());
+        assertTrue(victim.getResponseBody(), victim.getResponseBody().contains(
+                FixationProtectedServlet.PROTECTED + "tomcat"));
+    }
+
+
+    private static final class FixationClient extends SimpleHttpClient {
+
+        private FixationClient(int port) {
+            setPort(port);
+            setUseCookies(true);
+        }
+
+        private void doRequest(String method, String uri, String sessionId,
+                String body) throws Exception {
+            StringBuilder request = new StringBuilder();
+            request.append(method).append(' ').append(uri).append(" HTTP/1.1").append(CRLF);
+            request.append("Host: localhost").append(CRLF);
+            request.append("Connection: close").append(CRLF);
+            if (sessionId != null) {
+                request.append("Cookie: ").append(SESSION_COOKIE_NAME).append('=');
+                request.append(sessionId).append(CRLF);
+            }
+            if (body != null) {
+                request.append("Content-Type: application/x-www-form-urlencoded").append(CRLF);
+                request.append("Content-Length: ").append(body.length()).append(CRLF);
+            }
+            request.append(CRLF);
+            if (body != null) {
+                request.append(body);
+            }
+            reset();
+            setRequest(new String[] { request.toString() });
+            connect();
+            processRequest();
+            disconnect();
+        }
+
+        @Override
+        public boolean isResponseBodyOK() {
+            return true;
+        }
+    }
+
+
+    private static final class FixationProtectedServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+        public static final String PROTECTED = "PROTECTED RESOURCE FOR ";
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp)
+                throws ServletException, IOException {
+            resp.setContentType("text/plain;charset=UTF-8");
+            resp.getWriter().print(PROTECTED + req.getRemoteUser());
+        }
+    }
+
+
+    private static final class FixationLoginServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+        public static final String LOGIN_PAGE = "LOGIN PAGE";
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp)
+                throws ServletException, IOException {
+            resp.setContentType("text/plain;charset=UTF-8");
+            resp.getWriter().print(LOGIN_PAGE);
+        }
+
+        @Override
+        protected void doPost(HttpServletRequest req, HttpServletResponse resp)
+                throws ServletException, IOException {
+            doGet(req, resp);
+        }
     }
 
 
