@@ -16,22 +16,36 @@
  */
 package org.apache.catalina.authenticator;
 
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.security.auth.Subject;
+import javax.security.auth.callback.Callback;
 import javax.security.auth.callback.CallbackHandler;
+import javax.security.auth.callback.UnsupportedCallbackException;
 import javax.security.auth.message.AuthException;
 import javax.security.auth.message.AuthStatus;
 import javax.security.auth.message.MessageInfo;
 import javax.security.auth.message.MessagePolicy;
+import javax.security.auth.message.callback.CallerPrincipalCallback;
 import javax.security.auth.message.config.AuthConfigFactory;
+import javax.security.auth.message.config.AuthConfigProvider;
+import javax.security.auth.message.config.ServerAuthConfig;
 import javax.security.auth.message.module.ServerAuthModule;
+import javax.servlet.ServletException;
+import javax.servlet.http.HttpServlet;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
 import org.junit.After;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import org.apache.catalina.Context;
@@ -40,6 +54,7 @@ import org.apache.catalina.startup.TesterServlet;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.startup.TomcatBaseTest;
 import org.apache.tomcat.util.buf.ByteChunk;
+import org.apache.tomcat.util.descriptor.web.LoginConfig;
 
 /**
  * Tests for the Jakarta Authentication (JASPIC) handling in
@@ -49,15 +64,32 @@ public class TestAuthenticatorBaseJaspic extends TomcatBaseTest {
 
     private static final String MODULE_KEY = "org.apache.catalina.authenticator.jaspic.ServerAuthModule.1";
 
-    private String registrationID = null;
+    private static final String USER_HEADER = "X-Test-User";
+
+    // The number of ServerAuthModule instances that have been initialised
+    private static final List<String> INITIALISED_MODULES = new CopyOnWriteArrayList<>();
+    // Requests for one web application seen by a module bound to another
+    private static final List<String> SHARED_MODULE_REQUESTS = new CopyOnWriteArrayList<>();
+    // The web application of each ServerAuthModule that cleaned a Subject
+    private static final List<String> CLEANED_SUBJECT_CONTEXTS = new CopyOnWriteArrayList<>();
+
+    private final List<String> registrationIDs = new ArrayList<>();
+
+
+    @Before
+    public void clearRecords() {
+        INITIALISED_MODULES.clear();
+        SHARED_MODULE_REQUESTS.clear();
+        CLEANED_SUBJECT_CONTEXTS.clear();
+    }
 
 
     @After
-    public void removeRegistration() {
-        if (registrationID != null) {
+    public void removeRegistrations() {
+        for (String registrationID : registrationIDs) {
             AuthConfigFactory.getFactory().removeRegistration(registrationID);
-            registrationID = null;
         }
+        registrationIDs.clear();
     }
 
 
@@ -85,11 +117,165 @@ public class TestAuthenticatorBaseJaspic extends TomcatBaseTest {
     }
 
 
+    /*
+     * CVE-2026-75973. When several web applications share the default
+     * SimpleAuthConfigProvider, each one must use its own ServerAuthConfig
+     * (and therefore its own ServerAuthModule instances) rather than the one
+     * created for the first web application to authenticate a request.
+     */
+    @Test
+    public void testDefaultProviderServerAuthConfigNotShared() throws Exception {
+        registerDefaultProvider(TesterServerAuthModuleContextBound.class);
+
+        Tomcat tomcat = getTomcatInstance();
+        addContext(tomcat, "/a", new TesterServlet());
+        addContext(tomcat, "/b", new TesterServlet());
+
+        tomcat.start();
+
+        // The first request initialises JASPIC for /a
+        Assert.assertEquals(HttpServletResponse.SC_OK, doRequest("/a", "user"));
+        // /b must use its own ServerAuthModule, not the one bound to /a
+        Assert.assertEquals(HttpServletResponse.SC_OK, doRequest("/b", "user"));
+        Assert.assertEquals(HttpServletResponse.SC_OK, doRequest("/a", "user"));
+
+        Assert.assertEquals(SHARED_MODULE_REQUESTS.toString(), 0, SHARED_MODULE_REQUESTS.size());
+        Assert.assertEquals(2, INITIALISED_MODULES.size());
+    }
+
+
+    /*
+     * The ServerAuthConfig, and with it the ServerAuthModule instances, is
+     * created once per web application and then re-used, for requests that
+     * are authenticated by the Authenticator and for calls to
+     * HttpServletRequest.authenticate().
+     */
+    @Test
+    public void testServerAuthConfigCreatedOncePerContext() throws Exception {
+        registerDefaultProvider(TesterServerAuthModuleContextBound.class);
+
+        Tomcat tomcat = getTomcatInstance();
+        addContext(tomcat, "/a", new TesterAuthenticateServlet());
+        addContext(tomcat, "/b", new TesterAuthenticateServlet());
+
+        tomcat.start();
+
+        for (int i = 0; i < 3; i++) {
+            Assert.assertEquals(HttpServletResponse.SC_OK, doRequest("/a", "user"));
+            Assert.assertEquals(HttpServletResponse.SC_OK, doRequest("/b", "user"));
+        }
+
+        Assert.assertEquals(SHARED_MODULE_REQUESTS.toString(), 0, SHARED_MODULE_REQUESTS.size());
+        Assert.assertEquals(2, INITIALISED_MODULES.size());
+    }
+
+
+    /*
+     * HttpServletRequest.logout() must clean the Subject with the
+     * ServerAuthConfig of the web application.
+     */
+    @Test
+    public void testLogoutUsesServerAuthConfigOfContext() throws Exception {
+        registerDefaultProvider(TesterServerAuthModuleContextBound.class);
+
+        Tomcat tomcat = getTomcatInstance();
+        addContext(tomcat, "/a", new TesterServlet());
+        addContext(tomcat, "/b", new TesterLogoutServlet());
+
+        tomcat.start();
+
+        Assert.assertEquals(HttpServletResponse.SC_OK, doRequest("/a", "user"));
+        Assert.assertEquals(HttpServletResponse.SC_OK, doRequest("/b", "user"));
+
+        Assert.assertEquals(Collections.singletonList("/b"), CLEANED_SUBJECT_CONTEXTS);
+    }
+
+
+    /*
+     * A change of the provider registration must be picked up by the
+     * Authenticator even though it caches the ServerAuthConfig.
+     */
+    @Test
+    public void testProviderRegistrationChange() throws Exception {
+        registerDefaultProvider(TesterServerAuthModuleContextBound.class);
+
+        Tomcat tomcat = getTomcatInstance();
+        addContext(tomcat, "/a", new TesterServlet());
+
+        tomcat.start();
+
+        Assert.assertEquals(HttpServletResponse.SC_OK, doRequest("/a", "user"));
+
+        // Replace the default registration
+        registerDefaultProvider(TesterServerAuthModuleDeny.class);
+
+        Assert.assertEquals(HttpServletResponse.SC_FORBIDDEN, doRequest("/a", "user"));
+    }
+
+
+    /*
+     * If the provider cannot create a ServerAuthConfig the request fails with
+     * a 500 response and the ServerAuthConfig is created again for the next
+     * request.
+     */
+    @Test
+    public void testServerAuthConfigFailureIsRetried() throws Exception {
+        Map<String,String> properties = new HashMap<>();
+        properties.put(MODULE_KEY, TesterServerAuthModuleContextBound.class.getName());
+        registerDefaultProvider(new TesterFailOnceAuthConfigProvider(properties));
+
+        Tomcat tomcat = getTomcatInstance();
+        addContext(tomcat, "/a", new TesterServlet());
+
+        tomcat.start();
+
+        ByteChunk bc = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/a/", bc, createHeaders("user"), null);
+        Assert.assertEquals(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, rc);
+        Assert.assertFalse(bc.toString(), bc.toString().contains("Exception"));
+
+        Assert.assertEquals(HttpServletResponse.SC_OK, doRequest("/a", "user"));
+    }
+
+
+    private void addContext(Tomcat tomcat, String contextPath, HttpServlet servlet) {
+        Context ctx = tomcat.addContext(contextPath, null);
+        Tomcat.addServlet(ctx, "servlet", servlet);
+        ctx.addServletMappingDecoded("/", "servlet");
+        ctx.setLoginConfig(new LoginConfig("NONE", null, null, null));
+        ctx.getPipeline().addValve(new NonLoginAuthenticator());
+    }
+
+
+    private int doRequest(String contextPath, String user) throws IOException {
+        ByteChunk bc = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + contextPath + "/", bc, createHeaders(user), null);
+        if (rc == HttpServletResponse.SC_OK) {
+            Assert.assertEquals("OK", bc.toString());
+        }
+        return rc;
+    }
+
+
+    private static Map<String,List<String>> createHeaders(String user) {
+        Map<String,List<String>> reqHeaders = new HashMap<>();
+        reqHeaders.put(USER_HEADER, Collections.singletonList(user));
+        return reqHeaders;
+    }
+
+
     private void registerDefaultProvider(Class<? extends ServerAuthModule> moduleClass) {
         Map<String,String> properties = new HashMap<>();
         properties.put(MODULE_KEY, moduleClass.getName());
-        SimpleAuthConfigProvider provider = new SimpleAuthConfigProvider(properties, null);
-        registrationID = AuthConfigFactory.getFactory().registerConfigProvider(provider, null, null, "Test");
+        registerDefaultProvider(new SimpleAuthConfigProvider(properties, null));
+    }
+
+
+    private void registerDefaultProvider(AuthConfigProvider provider) {
+        String registrationID = AuthConfigFactory.getFactory().registerConfigProvider(provider, null, null, "Test");
+        if (!registrationIDs.contains(registrationID)) {
+            registrationIDs.add(registrationID);
+        }
     }
 
 
@@ -128,6 +314,135 @@ public class TestAuthenticatorBaseJaspic extends TomcatBaseTest {
                 throws AuthException {
             // Fail without setting an HTTP status code
             throw new AuthException();
+        }
+    }
+
+
+    /*
+     * Binds itself to the web application of the first request it validates,
+     * in the same way a module holds web application specific state, and
+     * rejects (and records) requests for any other web application. On
+     * success, the user name from the request header is passed to the
+     * CallbackHandler the module was initialised with.
+     */
+    public static class TesterServerAuthModuleContextBound extends TesterServerAuthModuleBase {
+
+        private volatile String boundContextPath = null;
+
+        @Override
+        public void initialize(MessagePolicy requestPolicy, MessagePolicy responsePolicy,
+                CallbackHandler handler, @SuppressWarnings("rawtypes") Map options) throws AuthException {
+            super.initialize(requestPolicy, responsePolicy, handler, options);
+            INITIALISED_MODULES.add(getClass().getName());
+        }
+
+        @Override
+        public AuthStatus validateRequest(MessageInfo messageInfo, Subject clientSubject, Subject serviceSubject)
+                throws AuthException {
+            HttpServletRequest request = (HttpServletRequest) messageInfo.getRequestMessage();
+            HttpServletResponse response = (HttpServletResponse) messageInfo.getResponseMessage();
+
+            String contextPath = request.getContextPath();
+            synchronized (this) {
+                if (boundContextPath == null) {
+                    boundContextPath = contextPath;
+                }
+            }
+            if (!boundContextPath.equals(contextPath)) {
+                SHARED_MODULE_REQUESTS.add(boundContextPath + " -> " + contextPath);
+                response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+                return AuthStatus.SEND_FAILURE;
+            }
+
+            String user = request.getHeader(USER_HEADER);
+            if (user != null) {
+                CallerPrincipalCallback cpc = new CallerPrincipalCallback(clientSubject, user);
+                try {
+                    handler.handle(new Callback[] { cpc });
+                } catch (IOException | UnsupportedCallbackException e) {
+                    AuthException ae = new AuthException();
+                    ae.initCause(e);
+                    throw ae;
+                }
+                return AuthStatus.SUCCESS;
+            }
+
+            response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+            return AuthStatus.SEND_FAILURE;
+        }
+
+        @Override
+        public void cleanSubject(MessageInfo messageInfo, Subject subject) throws AuthException {
+            CLEANED_SUBJECT_CONTEXTS.add(boundContextPath);
+        }
+    }
+
+
+    /*
+     * Rejects every request.
+     */
+    public static class TesterServerAuthModuleDeny extends TesterServerAuthModuleBase {
+
+        @Override
+        public AuthStatus validateRequest(MessageInfo messageInfo, Subject clientSubject, Subject serviceSubject)
+                throws AuthException {
+            ((HttpServletResponse) messageInfo.getResponseMessage()).setStatus(HttpServletResponse.SC_FORBIDDEN);
+            return AuthStatus.SEND_FAILURE;
+        }
+    }
+
+
+    /*
+     * Fails to create a ServerAuthConfig on the first call.
+     */
+    public static class TesterFailOnceAuthConfigProvider extends SimpleAuthConfigProvider {
+
+        private final AtomicBoolean failed = new AtomicBoolean(false);
+
+        public TesterFailOnceAuthConfigProvider(Map<String,String> properties) {
+            super(properties, null);
+        }
+
+        @Override
+        public ServerAuthConfig getServerAuthConfig(String layer, String appContext, CallbackHandler handler)
+                throws AuthException {
+            if (failed.compareAndSet(false, true)) {
+                throw new AuthException();
+            }
+            return super.getServerAuthConfig(layer, appContext, handler);
+        }
+    }
+
+
+    /*
+     * Authenticates the request (again) with HttpServletRequest.authenticate().
+     */
+    public static class TesterAuthenticateServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws ServletException, IOException {
+            if (req.authenticate(resp)) {
+                resp.setContentType("text/plain");
+                resp.getWriter().print("OK");
+            }
+        }
+    }
+
+
+    /*
+     * Logs the authenticated user out with HttpServletRequest.logout().
+     */
+    public static class TesterLogoutServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws ServletException, IOException {
+            req.logout();
+            resp.setContentType("text/plain");
+            resp.getWriter().print("OK");
         }
     }
 }
