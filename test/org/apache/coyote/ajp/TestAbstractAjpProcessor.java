@@ -24,6 +24,7 @@ import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -31,8 +32,11 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 
+import javax.servlet.AsyncContext;
 import javax.servlet.ServletContext;
 import javax.servlet.ServletException;
+import javax.servlet.ServletOutputStream;
+import javax.servlet.WriteListener;
 import javax.servlet.http.HttpServlet;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
@@ -43,6 +47,7 @@ import org.junit.Test;
 
 import org.apache.catalina.Context;
 import org.apache.catalina.LifecycleState;
+import org.apache.catalina.Wrapper;
 import org.apache.catalina.connector.Connector;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.startup.TomcatBaseTest;
@@ -668,6 +673,140 @@ public class TestAbstractAjpProcessor extends TomcatBaseTest {
     }
 
     /*
+     * Large enough that, while the proxy is not reading the response, most of it can not be written to the network
+     * and has to be buffered by the non-blocking write.
+     */
+    private static final int NON_BLOCKING_RESPONSE_BODY_LENGTH = 16 * 1024 * 1024;
+
+    private static final int NON_BLOCKING_REQUEST_BODY_PACKET_LENGTH = 1000;
+
+    /*
+     * A large non-blocking write followed by the end of the response. The end response message must not be written
+     * until the data buffered by the non-blocking write has been written else the end response message will be
+     * written part way through the response body and the rest of the response body will be read by the proxy as the
+     * start of the next response.
+     */
+    @Test(timeout = 120000)
+    public void testLargeNonBlockingWriteThenEndResponse() throws Exception {
+        doTestLargeNonBlockingWrite(NonBlockingWriteServlet.ACTION_COMPLETE);
+    }
+
+
+    /*
+     * A large non-blocking write followed by a flush. The flush message must not be written part way through the
+     * response body.
+     */
+    @Test(timeout = 120000)
+    public void testLargeNonBlockingWriteThenFlush() throws Exception {
+        doTestLargeNonBlockingWrite(NonBlockingWriteServlet.ACTION_FLUSH);
+    }
+
+
+    /*
+     * A large non-blocking write followed by reading the request body. The get body chunk message must not be written
+     * part way through the response body.
+     */
+    @Test(timeout = 120000)
+    public void testLargeNonBlockingWriteThenReadRequestBody() throws Exception {
+        doTestLargeNonBlockingWrite(NonBlockingWriteServlet.ACTION_READ_BODY);
+    }
+
+
+    private void doTestLargeNonBlockingWrite(int action) throws Exception {
+
+        Tomcat tomcat = getTomcatInstance();
+        // The proxy does not read the response for a while
+        Assert.assertTrue(tomcat.getConnector().setProperty("connectionTimeout", "60000"));
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        NonBlockingWriteServlet servlet = new NonBlockingWriteServlet(action);
+        Wrapper wrapper = Tomcat.addServlet(ctx, "nonBlockingWrite", servlet);
+        wrapper.setAsyncSupported(true);
+        ctx.addServletMappingDecoded("/", "nonBlockingWrite");
+
+        tomcat.start();
+
+        SimpleAjpClient ajpClient = new SimpleAjpClient();
+        ajpClient.setPort(getPort());
+        ajpClient.connect();
+
+        boolean readBody = action == NonBlockingWriteServlet.ACTION_READ_BODY;
+        byte[] requestBodyPacket = new byte[NON_BLOCKING_REQUEST_BODY_PACKET_LENGTH];
+        Arrays.fill(requestBodyPacket, (byte) 'R');
+
+        TesterAjpMessage forwardMessage;
+        TesterAjpMessage responseHeaders;
+        if (readBody) {
+            // The request body is sent in two packets. The first is sent with the request headers.
+            ajpClient.setMethod("POST");
+            forwardMessage = ajpClient.createForwardMessage();
+            forwardMessage.addHeader("Content-Length",
+                    Integer.toString(2 * NON_BLOCKING_REQUEST_BODY_PACKET_LENGTH));
+            forwardMessage.end();
+            responseHeaders = ajpClient.sendMessage(forwardMessage, ajpClient.createBodyMessage(requestBodyPacket));
+        } else {
+            ajpClient.setMethod("GET");
+            forwardMessage = ajpClient.createForwardMessage();
+            forwardMessage.end();
+            responseHeaders = ajpClient.sendMessage(forwardMessage);
+        }
+        validateResponseHeaders(responseHeaders, 200, "200");
+
+        // Don't read the response for a while so the large non-blocking write fills the network buffers
+        Thread.sleep(2000);
+
+        long responseBodyLength = 0;
+        int flushCount = 0;
+        int getBodyChunkCount = 0;
+        TesterAjpMessage message = ajpClient.readMessage();
+        while (true) {
+            byte type = message.readByte();
+            if (type == 0x03) {
+                // Send body chunk. A zero length chunk is a flush message.
+                int length = message.readInt();
+                if (length == 0) {
+                    Assert.assertEquals("Flush message written part way through the response body",
+                            NON_BLOCKING_RESPONSE_BODY_LENGTH, responseBodyLength);
+                    flushCount++;
+                }
+                responseBodyLength += length;
+                message = ajpClient.readMessage();
+            } else if (type == 0x06) {
+                // Get body chunk
+                Assert.assertTrue("Get body chunk message written part way through the response body at [" +
+                        responseBodyLength + "]",
+                        responseBodyLength >= NON_BLOCKING_RESPONSE_BODY_LENGTH - servlet.getResponseBufferSize());
+                Assert.assertTrue("Unexpected get body chunk message", readBody);
+                getBodyChunkCount++;
+                // Send the second request body packet
+                message = ajpClient.sendMessage(ajpClient.createBodyMessage(requestBodyPacket));
+            } else if (type == 0x05) {
+                // End response
+                Assert.assertEquals("End response message written part way through the response body",
+                        NON_BLOCKING_RESPONSE_BODY_LENGTH, responseBodyLength);
+                // The connection may be re-used
+                Assert.assertEquals(1, message.readByte());
+                break;
+            } else {
+                Assert.fail("Unexpected message type [" + type + "]");
+            }
+        }
+
+        if (action == NonBlockingWriteServlet.ACTION_FLUSH) {
+            Assert.assertTrue(flushCount > 0);
+        }
+        if (readBody) {
+            Assert.assertEquals(1, getBodyChunkCount);
+            Assert.assertEquals(2 * NON_BLOCKING_REQUEST_BODY_PACKET_LENGTH, servlet.getRequestBodyLength());
+        }
+
+        ajpClient.disconnect();
+    }
+
+
+    /*
      * When a request is rejected before the request body is read, the body packet that the proxy has already sent must
      * not be processed as the start of a new AJP request.
      */
@@ -754,6 +893,83 @@ public class TestAbstractAjpProcessor extends TomcatBaseTest {
 
         List<String> getUris() {
             return uris;
+        }
+    }
+
+
+    /*
+     * Writes the whole response body with a single non-blocking write and then, without waiting for that write to
+     * complete, completes the response, flushes the response or reads the request body.
+     */
+    static final class NonBlockingWriteServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        static final int ACTION_COMPLETE = 0;
+        static final int ACTION_FLUSH = 1;
+        static final int ACTION_READ_BODY = 2;
+
+        private final int action;
+
+        private volatile long requestBodyLength = -1;
+
+        private volatile int responseBufferSize = -1;
+
+        NonBlockingWriteServlet(int action) {
+            this.action = action;
+        }
+
+        @Override
+        protected void service(final HttpServletRequest req, final HttpServletResponse resp) throws IOException {
+            final AsyncContext asyncContext = req.startAsync();
+            resp.setContentType("application/octet-stream");
+            responseBufferSize = resp.getBufferSize();
+            final ServletOutputStream os = resp.getOutputStream();
+            os.setWriteListener(new WriteListener() {
+
+                private boolean written = false;
+
+                @Override
+                public void onWritePossible() throws IOException {
+                    if (written) {
+                        return;
+                    }
+                    written = true;
+
+                    byte[] body = new byte[NON_BLOCKING_RESPONSE_BODY_LENGTH];
+                    Arrays.fill(body, (byte) 'X');
+                    // A single, large non-blocking write. Most of this will be buffered.
+                    os.write(body);
+
+                    if (action == ACTION_FLUSH) {
+                        resp.flushBuffer();
+                    } else if (action == ACTION_READ_BODY) {
+                        InputStream is = req.getInputStream();
+                        byte[] buf = new byte[1024];
+                        long total = 0;
+                        int read;
+                        while (total < req.getContentLength() && (read = is.read(buf)) > -1) {
+                            total += read;
+                        }
+                        requestBodyLength = total;
+                    }
+
+                    asyncContext.complete();
+                }
+
+                @Override
+                public void onError(Throwable throwable) {
+                    asyncContext.complete();
+                }
+            });
+        }
+
+        long getRequestBodyLength() {
+            return requestBodyLength;
+        }
+
+        int getResponseBufferSize() {
+            return responseBufferSize;
         }
     }
 

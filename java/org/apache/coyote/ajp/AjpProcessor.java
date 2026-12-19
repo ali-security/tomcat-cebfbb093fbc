@@ -736,6 +736,8 @@ public class AjpProcessor extends AbstractProcessor {
 
         // Request more data immediately
         if (!waitingForBodyMessage) {
+            // Make sure the non-blocking write buffer is empty before sending the get body chunk message.
+            socketWrapper.flush(true);
             socketWrapper.write(true, getBodyMessageArray, 0, getBodyMessageArray.length);
             socketWrapper.flush(true);
             waitingForBodyMessage = true;
@@ -1184,11 +1186,13 @@ public class AjpProcessor extends AbstractProcessor {
         // non-blocking writes.
         // TODO Validate the assertion above
         if (!responseFinished) {
+            // Make sure the non-blocking write buffer is empty before sending the flush message.
+            socketWrapper.flush(true);
             if (ajpFlush) {
                 // Send the flush message
                 socketWrapper.write(true, flushMessageArray, 0, flushMessageArray.length);
+                socketWrapper.flush(true);
             }
-            socketWrapper.flush(true);
         }
     }
 
@@ -1202,6 +1206,9 @@ public class AjpProcessor extends AbstractProcessor {
             return;
 
         responseFinished = true;
+
+        // Make sure the non-blocking write buffer is empty before sending the end message.
+        socketWrapper.flush(true);
 
         if (getErrorState().isError()) {
             // Write the end and close message
@@ -1428,6 +1435,15 @@ public class AjpProcessor extends AbstractProcessor {
 
     private void writeData(ByteBuffer chunk) throws IOException {
         boolean blocking = (response.getWriteListener() == null);
+
+        if (blocking && socketWrapper.hasDataToWrite()) {
+            /*
+             * Make sure the non-blocking write buffer is empty before a blocking write. Non-blocking I/O ends (e.g.
+             * AsyncContext.complete()) before the data still held by the application's response buffer is written. That
+             * data must not be written part way through, or ahead of, the data buffered by an earlier non-blocking write.
+             */
+            socketWrapper.flush(true);
+        }
 
         int len = chunk.remaining();
         int off = 0;
