@@ -217,6 +217,11 @@ class StreamProcessor extends AbstractProcessor {
     }
 
 
+    Stream getStream() {
+        return stream;
+    }
+
+
     @Override
     public void recycle() {
         // StreamProcessor instances are not re-used.
