@@ -127,8 +127,10 @@ public class TestAsyncTimeoutGeneration {
         Field connectionsField =
                 AbstractProtocol.ConnectionHandler.class.getDeclaredField("connections");
         connectionsField.setAccessible(true);
-        ((Map) connectionsField.get(handler)).put(socket, processor);
-        return handler.process(new TesterSocketWrapper(socket), event);
+        // Processors are associated with the socket wrapper
+        TesterSocketWrapper socketWrapper = new TesterSocketWrapper(socket);
+        ((Map) connectionsField.get(handler)).put(socketWrapper, processor);
+        return handler.process(socketWrapper, event);
     }
 
 
@@ -301,7 +303,7 @@ public class TestAsyncTimeoutGeneration {
         }
 
         @Override
-        public void close() throws IOException {
+        protected void doClose() {
             // NO-OP
         }
 

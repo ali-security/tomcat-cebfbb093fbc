@@ -79,7 +79,9 @@ public class TestAprSocketWrapperLock {
             // close() must block until the lock is released
             assertBlockedOnLock("close()", lock, closer, done);
             Assert.assertNull(failure.get());
-            Assert.assertFalse(wrapper.isClosed());
+            // SocketWrapperBase.close() marks the wrapper closed before
+            // doClose() waits for the socket lock
+            Assert.assertTrue(wrapper.isClosed());
         } finally {
             lock.unlock();
         }
