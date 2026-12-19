@@ -178,6 +178,62 @@ public class TestDefaultServletPut extends TomcatBaseTest {
     }
 
 
+    /*
+     * CVE-2017-12617: a PUT to a path ending in '/' must not create a file at
+     * the path with the trailing '/' removed. Doing so allows a JSP to be
+     * uploaded (and then executed) despite *.jsp requests being mapped to the
+     * JSP servlet.
+     */
+    @Test
+    public void testPutJspWithTrailingSlash() throws Exception {
+        startTomcat();
+
+        String jsp = "<% out.println(\"pwned\"); %>";
+        Assert.assertEquals(HttpServletResponse.SC_CONFLICT, put("/evil.jsp/",
+                null, jsp, Integer.toString(jsp.length())));
+
+        Assert.assertFalse(new File(tempDocBase, "evil.jsp").exists());
+    }
+
+
+    /*
+     * CVE-2017-12617: a PUT to a path ending in '/' must not overwrite an
+     * existing file at the path with the trailing '/' removed.
+     */
+    @Test
+    public void testPutOverwriteWithTrailingSlash() throws Exception {
+        startTomcat();
+
+        Assert.assertEquals(HttpServletResponse.SC_CREATED,
+                put("/test.jsp", null, START_TEXT, START_LEN));
+
+        Assert.assertEquals(HttpServletResponse.SC_CONFLICT,
+                put("/test.jsp/", null, PATCH_TEXT, PATCH_LEN));
+
+        Assert.assertEquals(START_TEXT, new String(Files.readAllBytes(
+                new File(tempDocBase, "test.jsp").toPath()),
+                StandardCharsets.ISO_8859_1));
+    }
+
+
+    /*
+     * CVE-2017-12617: a file must not be served for a request path that ends
+     * in '/'.
+     */
+    @Test
+    public void testGetFileWithTrailingSlash() throws Exception {
+        startTomcat();
+
+        Assert.assertEquals(HttpServletResponse.SC_CREATED,
+                put("/test.txt", null, START_TEXT, START_LEN));
+        Assert.assertEquals(START_TEXT, get("/test.txt"));
+
+        int rc = getUrl("http://localhost:" + getPort() + "/test.txt/",
+                new ByteChunk(), null);
+        Assert.assertEquals(HttpServletResponse.SC_NOT_FOUND, rc);
+    }
+
+
     private void startTomcat() throws Exception {
         File dir = new File(tempDocBase, "dir");
         Assert.assertTrue(dir.mkdirs() || dir.isDirectory());

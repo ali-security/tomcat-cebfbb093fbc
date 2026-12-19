@@ -18,6 +18,8 @@ package org.apache.catalina.servlets;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -334,6 +336,48 @@ public class TestWebdavServlet extends TomcatBaseTest {
         client.connect();
         client.processRequest(true);
         return client;
+    }
+
+
+    /*
+     * CVE-2017-12617: a COPY whose Destination ends in '/' must not create a
+     * file (e.g. a JSP) at the destination path with the trailing '/' removed.
+     */
+    @Test
+    public void testCopyDestinationWithTrailingSlash() throws Exception {
+        File docBase = Files.createTempDirectory(
+                getTemporaryDirectory().toPath(), "webdav").toFile();
+        addDeleteOnTearDown(docBase);
+        String jsp = "<% out.println(\"pwned\"); %>";
+        Files.write(new File(docBase, "source.txt").toPath(),
+                jsp.getBytes(StandardCharsets.ISO_8859_1));
+
+        Tomcat tomcat = getTomcatInstance();
+        Context ctxt = tomcat.addContext("", docBase.getAbsolutePath());
+
+        Wrapper webdavServlet = Tomcat.addServlet(ctxt, "webdav", new WebdavServlet());
+        webdavServlet.addInitParameter("readonly", "false");
+
+        ctxt.addServletMappingDecoded("/*", "webdav");
+        tomcat.start();
+
+        Client client = new Client();
+        client.setPort(getPort());
+
+        // @formatter:off
+        client.setRequest(new String[] {
+                "COPY /source.txt HTTP/1.1" + CRLF +
+                    "Host: localhost:" + getPort() + CRLF +
+                    "Destination: /evil.jsp/" + CRLF +
+                    "Connection: Close" + CRLF +
+                    CRLF
+                });
+        // @formatter:on
+        client.connect();
+        client.processRequest(true);
+
+        Assert.assertEquals(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, client.getStatusCode());
+        Assert.assertFalse(new File(docBase, "evil.jsp").exists());
     }
 
 

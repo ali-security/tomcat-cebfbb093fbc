@@ -22,6 +22,7 @@ import java.net.MalformedURLException;
 import java.net.URL;
 
 import org.apache.catalina.LifecycleException;
+import org.apache.tomcat.util.compat.JrePlatform;
 import org.apache.tomcat.util.http.RequestUtil;
 
 public abstract class AbstractFileResourceSet extends AbstractResourceSet {
@@ -57,10 +58,24 @@ public abstract class AbstractFileResourceSet extends AbstractResourceSet {
             name = "";
         }
         File file = new File(fileBase, name);
+
+        // If the requested names ends in '/', the Java File API will return a
+        // matching file if one exists. This isn't what we want as it is not
+        // consistent with the Servlet spec rules for request mapping.
+        if (file.isFile() && name.endsWith("/")) {
+            return null;
+        }
+
         if (!mustExist || file.canRead()) {
 
             if (getRoot().getAllowLinking()) {
                 return file;
+            }
+
+            // Additional Windows specific checks to handle known problems with
+            // File.getCanonicalPath()
+            if (JrePlatform.IS_WINDOWS && isInvalidWindowsFilename(name)) {
+                return null;
             }
 
             // Check that this file is located under the WebResourceSet's base
@@ -103,6 +118,37 @@ public abstract class AbstractFileResourceSet extends AbstractResourceSet {
         }
         return file;
     }
+
+
+    private boolean isInvalidWindowsFilename(String name) {
+        if (name.length() == 0) {
+            return false;
+        }
+        // For typical length file names, this is 2-3 times faster than the
+        // equivalent regular expression. The cut-over point is file names (not
+        // full paths) of ~65 characters.
+        char[] chars = name.toCharArray();
+        for (char c : chars) {
+            if (c == '\"' || c == '<' || c == '>') {
+                // These characters are disallowed in Windows file names and
+                // there are known problems for file names with these characters
+                // when using File#getCanonicalPath().
+                // Note: There are additional characters that are disallowed in
+                //       Windows file names but these are not known to cause
+                //       problems when using File#getCanonicalPath().
+                return true;
+            }
+        }
+        // Windows does allow file names to end in ' ' unless specific low level
+        // APIs are used to create the files that bypass various checks. File
+        // names that end in ' ' are known to cause problems when using
+        // File#getCanonicalPath().
+        if (chars[chars.length -1] == ' ') {
+            return true;
+        }
+        return false;
+    }
+
 
     /**
      * Return a context-relative path, beginning with a "/", that represents
