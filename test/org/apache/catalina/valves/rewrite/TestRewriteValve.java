@@ -957,4 +957,95 @@ public class TestRewriteValve extends TomcatBaseTest {
             connection.disconnect();
         }
     }
+
+    @Test
+    public void testOrCondDoesNotSkipNonOrCond() throws Exception {
+        // (A OR B) AND C where A matches and C does not match
+        doTestOrCond("RewriteCond %{HTTP_HOST} localhost [OR]\n" +
+                "RewriteCond %{HTTP_HOST} 127.0.0.1\n" +
+                "RewriteCond %{REQUEST_URI} ^/admin\n" +
+                "RewriteRule ^(.*) /blocked$1 [R]", false);
+    }
+
+    @Test
+    public void testOrCondSecondMatchDoesNotSkipNonOrCond() throws Exception {
+        // The condition after the [OR] matches, the following non-OR
+        // condition does not match so the rule must not be applied
+        doTestOrCond("RewriteCond %{HTTP_HOST} nomatch [OR]\n" +
+                "RewriteCond %{HTTP_HOST} localhost\n" +
+                "RewriteCond %{REQUEST_URI} ^/admin\n" +
+                "RewriteRule ^(.*) /blocked$1 [R]", false);
+    }
+
+    @Test
+    public void testOrCondChainDoesNotSkipNonOrCond() throws Exception {
+        // (A OR B OR C) AND D where A matches and D does not match
+        doTestOrCond("RewriteCond %{HTTP_HOST} localhost [OR]\n" +
+                "RewriteCond %{HTTP_HOST} nomatch1 [OR]\n" +
+                "RewriteCond %{HTTP_HOST} nomatch2\n" +
+                "RewriteCond %{REQUEST_URI} ^/admin\n" +
+                "RewriteRule ^(.*) /blocked$1 [R]", false);
+    }
+
+    @Test
+    public void testOrCondThenNonOrCondMatch() throws Exception {
+        // (A OR B) AND C where B and C match so the rule must be applied
+        doTestOrCond("RewriteCond %{HTTP_HOST} nomatch [OR]\n" +
+                "RewriteCond %{HTTP_HOST} localhost\n" +
+                "RewriteCond %{REQUEST_URI} ^/other\n" +
+                "RewriteRule ^(.*) /blocked$1 [R]", true);
+    }
+
+    @Test
+    public void testOrCondFirstMatchThenNonOrCondMatch() throws Exception {
+        // (A OR B) AND C where A and C match so the rule must be applied
+        doTestOrCond("RewriteCond %{HTTP_HOST} localhost [OR]\n" +
+                "RewriteCond %{HTTP_HOST} nomatch\n" +
+                "RewriteCond %{REQUEST_URI} ^/other\n" +
+                "RewriteRule ^(.*) /blocked$1 [R]", true);
+    }
+
+    @Test
+    public void testOrCondNoMatch() throws Exception {
+        // (A OR B) AND C where neither A nor B match
+        doTestOrCond("RewriteCond %{HTTP_HOST} nomatch1 [OR]\n" +
+                "RewriteCond %{HTTP_HOST} nomatch2\n" +
+                "RewriteCond %{REQUEST_URI} ^/other\n" +
+                "RewriteRule ^(.*) /blocked$1 [R]", false);
+    }
+
+    private void doTestOrCond(String config, boolean expectRewrite) throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        Context ctx = tomcat.addContext("", null);
+
+        RewriteValve rewriteValve = new RewriteValve();
+        ctx.getPipeline().addValve(rewriteValve);
+
+        rewriteValve.setConfiguration(config);
+
+        Tomcat.addServlet(ctx, "snoop", new SnoopServlet());
+        ctx.addServletMappingDecoded("/other", "snoop");
+
+        tomcat.start();
+
+        ByteChunk res = new ByteChunk();
+        int rc;
+        boolean originalValue = HttpURLConnection.getFollowRedirects();
+        HttpURLConnection.setFollowRedirects(false);
+        try {
+            rc = getUrl("http://localhost:" + getPort() + "/other", res, null);
+        } finally {
+            HttpURLConnection.setFollowRedirects(originalValue);
+        }
+
+        if (expectRewrite) {
+            Assert.assertEquals(HttpServletResponse.SC_FOUND, rc);
+        } else {
+            Assert.assertEquals(HttpServletResponse.SC_OK, rc);
+            res.setCharset(StandardCharsets.UTF_8);
+            String body = res.toString();
+            Assert.assertTrue(body, body.contains("REQUEST-URI: /other"));
+        }
+    }
 }
