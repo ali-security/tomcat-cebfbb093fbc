@@ -20,6 +20,7 @@ package org.apache.catalina.realm;
 import java.security.Principal;
 import java.security.cert.X509Certificate;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -82,6 +83,12 @@ public class LockOutRealm extends CombinedRealm {
      * in access order from least recent to most recent.
      */
     protected Map<String,LockRecord> failedUsers = null;
+
+    /*
+     * Should user names (the keys) in the failedUsers Map be treated in a case
+     * sensitive manner. The default is false.
+     */
+    private boolean caseSensitive = false;
 
 
     /**
@@ -247,6 +254,7 @@ public class LockOutRealm extends CombinedRealm {
      * attempt to authenticated a locked user will log a warning.
      */
     private boolean isLocked(String username) {
+        username = normalizeUsername(username);
         LockRecord lockRecord = null;
         synchronized (this) {
             lockRecord = failedUsers.get(username);
@@ -274,6 +282,7 @@ public class LockOutRealm extends CombinedRealm {
      * failure is removed.
      */
     private synchronized void registerAuthSuccess(String username) {
+        username = normalizeUsername(username);
         // Successful authentication means removal from the list of failed users
         failedUsers.remove(username);
     }
@@ -284,6 +293,7 @@ public class LockOutRealm extends CombinedRealm {
      * authentication.
      */
     private void registerAuthFailure(String username) {
+        username = normalizeUsername(username);
         LockRecord lockRecord = null;
         synchronized (this) {
             if (!failedUsers.containsKey(username)) {
@@ -388,6 +398,29 @@ public class LockOutRealm extends CombinedRealm {
      */
     public void setCacheRemovalWarningTime(int cacheRemovalWarningTime) {
         this.cacheRemovalWarningTime = cacheRemovalWarningTime;
+    }
+
+
+    public boolean getCaseSensitive() {
+        return caseSensitive;
+    }
+
+
+    public void setCaseSensitive(boolean caseSensitive) {
+        this.caseSensitive = caseSensitive;
+    }
+
+
+    /*
+     * Normalise the user name used as the key in the failedUsers Map so that
+     * lock out decisions are not bypassed by varying the case of the user name
+     * unless case sensitivity has been explicitly enabled.
+     */
+    private String normalizeUsername(String username) {
+        if (username == null || getCaseSensitive()) {
+            return username;
+        }
+        return username.toLowerCase(Locale.ROOT);
     }
 
 
